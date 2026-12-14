@@ -1,5 +1,5 @@
 /** Custom-model UI, appended to the vendor preload. Sandboxed preloads require Electron only. */
-import { ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer } from 'electron';
 
 interface CustomModelEntry {
   name: string;
@@ -15,6 +15,174 @@ interface CustomModelEntry {
   allowUnauthorized?: boolean;
   encrypted?: boolean;
   [key: string]: unknown;
+}
+interface QuotaContinuitySettings {
+  version: 1;
+  enabled: boolean;
+  singleModelName: string;
+  orchestration: { plannerModelName: string; executorModelName: string };
+  recoveryPolicy: 'automatic' | 'manual';
+}
+interface NativeQuotaSnapshot {
+  supported: boolean;
+  quotaBlocked?: boolean;
+  remainingFraction?: number;
+  resetTime?: string;
+  mode?: 'single' | 'orchestrator';
+  originalModel?: string;
+  selection?: { modelValue: number; plannerValue?: number | string; reserveValue?: number };
+  conversationId?: string;
+  draftScopeKey?: string;
+  draftLifecycleSupported?: boolean;
+  draftLifecycleVerified?: boolean;
+  draftServices?: number;
+  draftWritable?: number;
+  created?: (NativeQuotaSnapshot & { conversationId: string; reserveValue: number })[];
+}
+/** Serialized into the native renderer. Recognizes the inspected 2.40 component contract only. */
+function nativeQuotaUI(command: string, parameters: Record<string, unknown> = {}): NativeQuotaSnapshot | boolean | number | Promise<boolean> {
+  type NativeProps = Record<string, any>;
+  const controls = Array.from(document.querySelectorAll<HTMLElement>('button[aria-label^="Select model, current:"]'));
+  if (controls.length !== 1) return { supported: false };
+  const control = controls[0];
+  const property = Object.keys(control).find((key) => key.startsWith('__reactFiber$'));
+  let fiber: NativeProps | undefined = property ? (control as unknown as NativeProps)[property] : undefined;
+  let picker: NativeProps | undefined;
+  let composer: NativeProps | undefined;
+  const services: NativeProps[] = [];
+  const collectService = (service: NativeProps | undefined) => {
+    if (service && typeof service.startCascade === 'function' && typeof service.sendUserCascadeMessage === 'function' &&
+      !services.includes(service)) services.push(service);
+  };
+  for (let depth = 0; fiber && depth < 160; depth++, fiber = fiber.return) {
+    const props = fiber.memoizedProps;
+    if (!props || typeof props !== 'object') continue;
+    if (Array.isArray(props.modelOptions) && typeof props.setSelectedModel === 'function' && props.selectedModel)
+      picker ||= props;
+    if (props.currentModelConfig && typeof props.hasQuotaOrCredits === 'boolean') composer ||= props;
+    collectService(props.value);
+    let dependency = fiber.dependencies?.firstContext;
+    for (let count = 0; dependency && count < 32; count++, dependency = dependency.next) collectService(dependency.memoizedValue);
+  }
+  if (!picker || !composer || !Number.isSafeInteger(picker.selectedModel.value)) return { supported: false };
+  const selected = picker.selectedModel;
+  const mode = /\bOrchestrator\b/.test(control.getAttribute('aria-label') || '') ? 'orchestrator' : 'single';
+  const config = composer.currentModelConfig;
+  const quota = config.quotaInfo;
+  const nativeModel = typeof config.modelId === 'string' ? config.modelId : String(config.value);
+  const quotaBlocked = composer.hasQuotaOrCredits === false && quota?.remainingFraction === 0 &&
+    !nativeModel.startsWith('custom-');
+  const plannerValue = picker.orchestratorPick?.model;
+  const selection = { modelValue: selected.value,
+    ...(Number.isSafeInteger(plannerValue) || plannerValue === 'default' ? { plannerValue } : {}) };
+  let resetTime: string | undefined;
+  if (quota?.resetTime && typeof quota.resetTime === 'object') {
+    const milliseconds = Number(quota.resetTime.seconds) * 1000 + Number(quota.resetTime.nanos || 0) / 1e6;
+    if (Number.isFinite(milliseconds) && milliseconds > 0) resetTime = new Date(milliseconds).toISOString();
+  } else if (typeof quota?.resetTime === 'string' && Number.isFinite(Date.parse(quota.resetTime))) resetTime = quota.resetTime;
+  const main = window as unknown as NativeProps;
+  const bridgeKey = '__agyQuotaDraftLifecycleV1';
+  const bridge = main[bridgeKey] ||= { wrapped: new WeakSet(), created: [], pending: undefined };
+  const draft = !composer.cascadeId && composer.inExistingConversation === false && typeof composer.draftScopeKey === 'string';
+  const writableServices = services.filter((service) => {
+    const descriptor = Object.getOwnPropertyDescriptor(service, 'startCascade');
+    return descriptor ? descriptor.writable === true : Object.isExtensible(service);
+  });
+  {
+    for (const service of writableServices) {
+      if (bridge.wrapped.has(service)) continue;
+      const original = service.startCascade;
+      service.startCascade = async function (...args: NativeProps[]) {
+        const request = args[0];
+        // Re-read the native draft at the instant of creation, including navigation/manual changes.
+        const currentDraft = nativeQuotaUI('inspect') as NativeQuotaSnapshot;
+        const pending = bridge.pending;
+        const uuid = typeof request?.cascadeId === 'string' && /^[a-f0-9-]{36}$/i.test(request.cascadeId);
+        const eligible = pending && currentDraft.supported && currentDraft.draftScopeKey === pending.draftScopeKey &&
+          currentDraft.mode === pending.snapshot.mode && uuid && !request.baseTrajectoryIdentifier &&
+          (request.requestedModel === pending.reserveValue || request.requestedModel === pending.modelValue);
+        if (eligible) pending.creatingId = request.cascadeId;
+        let result;
+        try { result = await original.apply(this, args); }
+        catch (error) {
+          if (eligible && bridge.pending === pending) delete pending.creatingId;
+          throw error;
+        }
+        if (uuid && result?.cascadeId === request.cascadeId && Number.isSafeInteger(request.requestedModel)) bridge.lifecycleVerified = true;
+        if (eligible && bridge.pending === pending && result?.cascadeId === request.cascadeId) {
+          bridge.pending = undefined;
+          bridge.created.push({ ...pending.snapshot, conversationId: result.cascadeId, reserveValue: pending.reserveValue });
+          if (bridge.created.length > 32) bridge.created.shift();
+        }
+        return result;
+      };
+      bridge.wrapped.add(service);
+    }
+  }
+  if (command === 'drain-drafts') {
+    const created = bridge.created.splice(0);
+    return { supported: true, created } as NativeQuotaSnapshot;
+  }
+  if (command === 'arm-draft') {
+    if (!draft || !quotaBlocked || !writableServices.length || picker.locked || composer.isRunning) return false;
+    const target = picker.modelOptions.find((option: NativeProps) => option.modelId === parameters.catalogId || option.modelAlias === parameters.catalogId);
+    if (!target || target.disabled || !Number.isSafeInteger(target.value) || !String(target.modelId || target.modelAlias || '').startsWith('custom-')) return false;
+    bridge.pending = { reserveValue: target.value, modelValue: selected.value, draftScopeKey: composer.draftScopeKey,
+      snapshot: { quotaBlocked: true, remainingFraction: 0, mode, originalModel: nativeModel, selection,
+        resetTime } };
+    if (mode === 'orchestrator') {
+      if (typeof picker.orchestratorPick?.select !== 'function') { bridge.pending = undefined; return false; }
+      picker.orchestratorPick.select(target.value);
+    } else picker.setSelectedModel(target);
+    return target.value as number;
+  }
+  if (bridge.pending && !bridge.pending.creatingId && (!draft || composer.draftScopeKey !== bridge.pending.draftScopeKey ||
+    (mode === 'orchestrator' ? plannerValue : selected.value) !== bridge.pending.reserveValue)) bridge.pending = undefined;
+  if (command === 'inspect') {
+    return { supported: true, quotaBlocked, mode, originalModel: nativeModel,
+      conversationId: typeof composer.cascadeId === 'string' ? composer.cascadeId : undefined,
+      draftScopeKey: draft ? composer.draftScopeKey : undefined, draftLifecycleSupported: writableServices.length > 0,
+      draftLifecycleVerified: bridge.lifecycleVerified === true,
+      draftServices: services.length, draftWritable: writableServices.length,
+      remainingFraction: quota?.remainingFraction === 0 ? 0 : undefined, resetTime, selection };
+  }
+  if (picker.locked || composer.isRunning) return false;
+  if (command === 'refresh') { if (typeof picker.refreshModels === 'function') return Promise.resolve(picker.refreshModels()).then(() => true); return false; }
+  if (command === 'switch') {
+    if (!quotaBlocked) return false;
+    const target = picker.modelOptions.find((option: NativeProps) => option.modelId === parameters.catalogId || option.modelAlias === parameters.catalogId);
+    if (!target || target.disabled || !Number.isSafeInteger(target.value) || !String(target.modelId || target.modelAlias || '').startsWith('custom-')) return false;
+    if (mode === 'orchestrator') {
+      if (typeof picker.orchestratorPick?.select !== 'function') return false;
+      picker.orchestratorPick.select(target.value);
+    } else picker.setSelectedModel(target);
+    return target.value as number;
+  }
+  if (command === 'restore') {
+    const original = parameters.selection as typeof selection | undefined;
+    if (!original || !Number.isSafeInteger(original.modelValue)) return false;
+    const reserveValue = (parameters.selection as NativeQuotaSnapshot['selection'])?.reserveValue;
+    const current = mode === 'orchestrator' ? picker.orchestratorPick?.model : selected.value;
+    const previous = mode === 'orchestrator' ? original.plannerValue : original.modelValue;
+    if (current !== reserveValue && current !== previous) return false;
+    if (mode === 'orchestrator' && typeof picker.orchestratorPick?.select === 'function') {
+      if (original.plannerValue === 'default') {
+        // Refreshing must confirm the original effective planner is available.
+        const effective = picker.modelOptions.find((option: NativeProps) => option.value === original.modelValue);
+        if (!effective || effective.disabled || effective.quotaInfo?.remainingFraction === 0) return false;
+        picker.orchestratorPick.select('default'); return true;
+      }
+      const target = picker.modelOptions.find((option: NativeProps) => option.value === original.plannerValue);
+      if (!target || target.disabled || target.quotaInfo?.remainingFraction === 0) return false;
+      picker.orchestratorPick.select(original.plannerValue);
+    } else {
+      const target = picker.modelOptions.find((option: NativeProps) => option.value === original.modelValue);
+      if (!target || target.disabled || target.quotaInfo?.remainingFraction === 0) return false;
+      picker.setSelectedModel(target);
+    }
+    return true;
+  }
+  return false;
 }
 interface ProviderPreset {
   id: string;
@@ -93,6 +261,10 @@ interface AccountQuota {
 }
 const storageAPI = {
   getCustomModels: (): Promise<CustomModelEntry[]> => ipcRenderer.invoke('storage:get-custom-models'),
+  getNativeFallback: (): Promise<ActionResult & { settings: QuotaContinuitySettings; states: { conversationId: string; mode: string; retryAt: number; nativeSelection?: NativeQuotaSnapshot['selection']; usedModels?: Record<string, string> }[] }> =>
+    ipcRenderer.invoke('storage:get-native-fallback'),
+  saveNativeFallback: (settings: QuotaContinuitySettings): Promise<ActionResult> => ipcRenderer.invoke('storage:save-native-fallback', settings),
+  resetNativeFallback: (conversationId?: string): Promise<ActionResult> => ipcRenderer.invoke('storage:reset-native-fallback', conversationId),
   saveCustomModel: (model: CustomModelEntry): Promise<ActionResult> =>
     ipcRenderer.invoke('storage:save-custom-model', model),
   deleteCustomModel: (name: string): Promise<ActionResult> => ipcRenderer.invoke('storage:delete-custom-model', name),
@@ -106,6 +278,122 @@ const storageAPI = {
 };
 
 window.addEventListener('DOMContentLoaded', () => {
+  let quotaContextKey = '';
+  let quotaContextBusy = false;
+  let lastQuotaPoll = 0;
+  let nativeQuotaSupported = false;
+  let nativeDraftVerified = false;
+  let lastNativeRecovery = '';
+  const nativeQuota = async (command: string, parameters: Record<string, unknown> = {}) => {
+    if (typeof contextBridge?.executeInMainWorld !== 'function') return { supported: false } as NativeQuotaSnapshot;
+    return await contextBridge.executeInMainWorld({ func: nativeQuotaUI, args: [command, parameters] });
+  };
+  async function restoreQuotaSelection(state: { nativeSelection?: NativeQuotaSnapshot['selection'] }): Promise<boolean> {
+    if (state.nativeSelection?.reserveValue === undefined) return true;
+    return (await nativeQuota('restore', { selection: state.nativeSelection })) === true;
+  }
+  async function updateQuotaContinuityContext(): Promise<void> {
+    if (quotaContextBusy) return;
+    quotaContextBusy = true;
+    try {
+      const snapshot = await nativeQuota('inspect') as NativeQuotaSnapshot;
+      if (!snapshot?.supported || !snapshot.mode) return;
+      nativeQuotaSupported = true;
+      nativeDraftVerified ||= snapshot.draftLifecycleVerified === true;
+      const drafts = await nativeQuota('drain-drafts') as NativeQuotaSnapshot;
+      for (const created of drafts.created || []) {
+        await ipcRenderer.invoke('storage:activate-native-fallback-preflight', created);
+        await ipcRenderer.invoke('storage:mark-native-fallback-selection', created.conversationId, created.reserveValue);
+      }
+      const routeId = window.location.pathname.match(/\/(?:c|conversation)\/([a-f0-9-]{36})(?:\/|$)/i)?.[1];
+      const conversationId = snapshot.conversationId || routeId;
+      if (!conversationId) {
+        if (!snapshot.quotaBlocked || !snapshot.draftLifecycleSupported || Date.now() - lastQuotaPoll < 3000) return;
+        lastQuotaPoll = Date.now();
+        const [result, models] = await Promise.all([storageAPI.getNativeFallback(), storageAPI.getCustomModels()]);
+        if (!result.settings.enabled) return;
+        const name = snapshot.mode === 'orchestrator' ? result.settings.orchestration.plannerModelName : result.settings.singleModelName;
+        const reserve = models.find((model) => model.name === name);
+        if (reserve?.nativeCatalogId) await nativeQuota('arm-draft', { catalogId: reserve.nativeCatalogId });
+        return;
+      }
+      if (routeId && snapshot.conversationId && routeId !== snapshot.conversationId) return;
+      const mode = snapshot.mode;
+      const key = `${conversationId}:${mode}:${JSON.stringify(snapshot.selection)}:${snapshot.draftLifecycleVerified}:${snapshot.draftServices}:${snapshot.draftWritable}`;
+      if (key !== quotaContextKey) {
+        const result = await ipcRenderer.invoke('storage:register-native-fallback-context', { conversationId, mode, selection: snapshot.selection,
+          capabilities: { draftLifecycleVerified: snapshot.draftLifecycleVerified === true, draftServices: snapshot.draftServices, draftWritable: snapshot.draftWritable } });
+        if (result?.success) quotaContextKey = key;
+      }
+      if (Date.now() - lastQuotaPoll < 3000) return;
+      lastQuotaPoll = Date.now();
+      let result = await storageAPI.getNativeFallback();
+      let state = result?.states?.find((entry) => entry.conversationId === conversationId);
+      const names = await storageAPI.getCustomModels();
+      if (result.settings.enabled && snapshot.quotaBlocked && !state) {
+        const activated = await ipcRenderer.invoke('storage:activate-native-fallback-preflight', { ...snapshot, conversationId });
+        if (activated?.success) {
+          result = await storageAPI.getNativeFallback();
+          state = result.states.find((entry) => entry.conversationId === conversationId);
+        }
+      }
+      if (state && snapshot.quotaBlocked && result.settings.enabled) {
+        const name = state.mode === 'orchestrator' ? result.settings.orchestration.plannerModelName : result.settings.singleModelName;
+        const reserve = names.find((entry) => entry.name === name);
+        if (reserve?.nativeCatalogId) {
+          const selectedValue = await nativeQuota('switch', { catalogId: reserve.nativeCatalogId });
+          if (typeof selectedValue === 'number') {
+            await ipcRenderer.invoke('storage:mark-native-fallback-selection', conversationId, selectedValue);
+            state.nativeSelection = { ...state.nativeSelection!, reserveValue: selectedValue };
+          }
+        }
+      }
+      const recoveryKey = state ? `${conversationId}:${state.retryAt}` : '';
+      if (state?.nativeSelection?.reserveValue !== undefined && result.settings.recoveryPolicy === 'automatic' &&
+        Date.now() >= state.retryAt && lastNativeRecovery !== recoveryKey) {
+        await nativeQuota('refresh');
+        if (await restoreQuotaSelection(state)) lastNativeRecovery = recoveryKey;
+        else await ipcRenderer.invoke('storage:defer-native-fallback-recovery', conversationId);
+        // The proxy keeps state until the next official generation succeeds.
+      }
+      let badge = document.getElementById('agy-quota-active');
+      if (!state) { badge?.remove(); return; }
+      const controls = document.querySelectorAll<HTMLElement>('button[aria-label^="Select model, current:"]');
+      if (controls.length !== 1) return;
+      if (!badge) {
+        badge = document.createElement('div'); badge.id = 'agy-quota-active'; badge.setAttribute('role', 'status');
+        badge.style.cssText = 'font:12px system-ui;padding:6px 10px;border:1px solid #b58900;border-radius:6px;max-width:700px;margin:4px auto;';
+        controls[0].closest('[data-testid="antigravity.agentSidePanelInputBox"]')?.append(badge);
+        if (!badge.isConnected) controls[0].parentElement?.parentElement?.append(badge);
+      }
+      const label = (name: string) => names.find((model) => model.name === name)?.displayName || name;
+      const settings = result.settings;
+      const text = state.mode === 'orchestrator'
+        ? `Quota reserve — planner: ${label(state.usedModels?.planner || settings.orchestration.plannerModelName)}; executor: ${label(state.usedModels?.executor || settings.orchestration.executorModelName)}.`
+        : `Quota reserve: ${label(state.usedModels?.single || settings.singleModelName)}.`;
+      const signature = `${conversationId}:${text}:${JSON.stringify(state.nativeSelection)}`;
+      if (badge.dataset.signature === signature) return;
+      badge.dataset.signature = signature;
+      badge.textContent = `${text} `;
+      const restore = document.createElement('button'); restore.textContent = 'Return to primary profile'; restore.type = 'button';
+      restore.onclick = () => { void (async () => {
+        if (!await restoreQuotaSelection(state!)) {
+          badge!.textContent = `${text} The primary profile is still unavailable or a run is in progress.`;
+          return;
+        }
+        await storageAPI.resetNativeFallback(conversationId);
+        lastQuotaPoll = 0;
+      })(); };
+      badge.append(restore);
+    } catch { /* Older/unsupported native layouts remain unavailable; do not guess a conversation. */ }
+    finally { quotaContextBusy = false; }
+  }
+  if (typeof MutationObserver !== 'undefined' && typeof contextBridge?.executeInMainWorld === 'function') {
+    const quotaContextObserver = new MutationObserver(() => { void updateQuotaContinuityContext(); });
+    quotaContextObserver.observe(document.body, { childList: true, subtree: true });
+    const quotaContextTimer = window.setInterval(() => { void updateQuotaContinuityContext(); }, 1000);
+    window.addEventListener('pagehide', () => { quotaContextObserver.disconnect(); window.clearInterval(quotaContextTimer); }, { once: true });
+  }
   let modelList: CustomModelEntry[] = [];
   let renderVersion = 0;
   let searchTerm = '';
@@ -2161,6 +2449,45 @@ window.addEventListener('DOMContentLoaded', () => {
     );
   }
 
+  async function openQuotaContinuity(): Promise<void> {
+    const { body, status } = openModal('Quota continuity');
+    try {
+      body.append(element('p', 'agy-muted', nativeQuotaSupported
+        ? 'Native 2.40 model picker validated in this window.'
+        : 'Open a conversation before enabling, to validate the native picker integration.'));
+      if (nativeDraftVerified) body.append(element('p', 'agy-muted', 'Native conversation-creation event verified in this window.'));
+      const [result, models] = await Promise.all([storageAPI.getNativeFallback(), storageAPI.getCustomModels()]);
+      requireSuccess(result);
+      const settings = result.settings;
+      const eligible = models.filter((model) => {
+        try { return model.enabled !== false && model.provider !== 'google-cloudcode' &&
+          !/(^|\.)googleapis\.com$/i.test(new URL(model.apiUrl).hostname); } catch { return false; }
+      });
+      const choices: [string, string][] = [['', 'Select a custom model'],
+        ...eligible.map((model): [string, string] => [model.name, model.displayName || model.name])];
+      body.append(element('p', 'agy-muted', 'When the official quota is exhausted, continue with the reserve models. Official subagents are also covered; explicit custom selections are preserved.'));
+      const enabled = selectField(body, 'Automatic quota switch', 'agy-quota-enabled', [['false', 'Disabled'], ['true', 'Enabled']], String(settings.enabled));
+      const single = selectField(body, 'Reserve model for single conversations and subagents', 'agy-quota-single', choices, settings.singleModelName);
+      body.append(element('h3', '', 'Orchestration reserve profile'));
+      const planner = selectField(body, 'Planner reserve', 'agy-quota-planner', choices, settings.orchestration.plannerModelName);
+      const executor = selectField(body, 'Executor reserve', 'agy-quota-executor', choices, settings.orchestration.executorModelName);
+      const recovery = selectField(body, 'After quota recovery', 'agy-quota-recovery', [
+        ['automatic', 'Return to the official model automatically'], ['manual', 'Stay on the reserve until manually switched'],
+      ], settings.recoveryPolicy);
+      body.append(element('p', 'agy-muted', 'Automatic recovery happens between calls, at the time reported by Google. When no time is given, a retry happens after 30 minutes.'));
+      body.append(button('Save quota continuity', async () => {
+        if (enabled.value === 'true' && !nativeQuotaSupported && !(await nativeQuota('inspect') as NativeQuotaSnapshot)?.supported)
+          throw new Error('Open a conversation to validate the native picker before enabling quota continuity.');
+        requireSuccess(await storageAPI.saveNativeFallback({ version: 1, enabled: enabled.value === 'true',
+          singleModelName: single.value, orchestration: { plannerModelName: planner.value, executorModelName: executor.value },
+          recoveryPolicy: recovery.value as QuotaContinuitySettings['recoveryPolicy'] }));
+        setStatus(status, 'Settings saved. The next calls will use this policy.');
+      }, status, true));
+      const active = result.states;
+      body.append(element('p', 'agy-muted', active.length ? `${active.length} conversation(s) on quota reserve.` : 'No conversations are on quota reserve.'));
+      if (active.length) body.append(element('p', 'agy-muted', 'To restore the primary profile, open the conversation and use the button on the active reserve notice.'));
+    } catch (error) { setStatus(status, error instanceof Error ? error.message : 'Could not load quota continuity.', true); }
+  }
   async function openDiagnostics(): Promise<void> {
     const { body, status } = openModal('Proxy diagnostics');
     body.append(
@@ -2395,6 +2722,7 @@ window.addEventListener('DOMContentLoaded', () => {
       button('Export', () => openImportExport('export')),
       button('Remote gateway', openGateway),
       button('Diagnostics', openDiagnostics),
+      button('Quota continuity', openQuotaContinuity),
     );
     const search = field(section, 'Search models', 'agy-model-search', searchTerm, 'search');
     search.placeholder = 'Search by name, model ID or provider';

@@ -802,6 +802,8 @@ async function runNativeReserve(call: NativeFallbackCall, res: http.ServerRespon
   await resolveFileData(call.prepared.body as GeminiRequestBody, call.headers, res);
   if (res.destroyed || res.writableEnded) return;
   res.setHeader('X-Antigravity-Reserve-Model', model.name);
+  const context = fallbackContext(call);
+  if (context) call.manager.recordUse(context, model.name);
   const reserve = { ...model, fallbackModels: model.fallbackModels?.filter((name) =>
     call.models.some((candidate) => candidate.name === name && eligibleFallbackModel(candidate))) };
   await runCustomModelRequest(res, reserve, call.prepared.body, call.stream, call.models, true, 'request', call.prepared,
@@ -946,7 +948,12 @@ function forwardToGoogle(
           try {
             const text = proxyRes.headers['content-encoding'] === 'gzip'
               ? require('zlib').gunzipSync(original, { maxOutputLength: 64 * 1024 }).toString('utf8') : original.toString('utf8');
-            const context = fallbackContext(fallback);
+            let context = fallbackContext(fallback);
+            // Native UI navigation can complete just after the first inference was dispatched.
+            for (let pending = 0; !context && pending < 10 && !res.destroyed; pending++) {
+              await new Promise<void>((resolve) => setTimeout(resolve, 50));
+              context = fallbackContext(fallback);
+            }
             const reserve = context && fallback.manager.activate(context, proxyRes.statusCode || 500, text,
               fallback.models, proxyRes.headers['retry-after']);
             if (reserve) {
@@ -1773,6 +1780,13 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
             ? resolveConfiguredSubagentModel(customModels, prepared.modelName)
             : requestedCustomModel;
           if (matchedCustomModel) {
+            try {
+              const quotaManager = getNativeFallbackManager(path.dirname(getCustomModelsPath()));
+              if (quotaManager.settings(customModels).enabled) {
+                const customContext = quotaManager.contextForRequest(actualGeminiBody as Record<string, unknown>, matchedCustomModel.name);
+                if (customContext) quotaManager.recordUse(customContext, matchedCustomModel.name);
+              }
+            } catch { log.warn('[Proxy] Quota continuity metadata unavailable; preserving explicit custom selection.'); }
             log.info(
               `[Proxy] Intercepting Cloud Code generation for custom model: ${modelName} => ${matchedCustomModel.displayName}`,
             );

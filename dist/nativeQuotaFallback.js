@@ -115,13 +115,40 @@ class NativeFallbackManager {
         this.directory = directory;
         this.now = now;
         this.probes = new Set();
+        this.contexts = new Map();
+        this.selections = new Map();
         this.settingsFile = path.join(directory, 'native_fallback.json');
         this.stateFile = path.join(directory, 'native_fallback_state.json');
+    }
+    registerContext(value) {
+        if (!object(value) || !id(value.conversationId) || !['single', 'orchestrator'].includes(String(value.mode)))
+            throw new Error('Invalid native conversation context.');
+        if (object(value.capabilities)) {
+            const capability = value.capabilities;
+            if (typeof capability.draftLifecycleVerified === 'boolean' && Number.isSafeInteger(capability.draftServices) &&
+                Number(capability.draftServices) >= 0 && Number(capability.draftServices) <= 160 && Number.isSafeInteger(capability.draftWritable)) {
+                const filename = path.join(this.directory, 'native_fallback_runtime.json');
+                const metadata = { version: 1, nativeContract: 'standalone-2.40', draftServices: capability.draftServices,
+                    draftWritable: capability.draftWritable, draftLifecycleVerified: capability.draftLifecycleVerified };
+                if (JSON.stringify(readJson(filename)) !== JSON.stringify(metadata))
+                    writeJson(filename, metadata);
+            }
+        }
+        this.contexts.delete(value.conversationId);
+        this.contexts.set(value.conversationId, value.mode);
+        if (!this.states().some((entry) => entry.conversationId === value.conversationId) &&
+            object(value.selection) && Number.isSafeInteger(value.selection.modelValue) && Number(value.selection.modelValue) >= 0)
+            this.selections.set(value.conversationId, { modelValue: Number(value.selection.modelValue),
+                ...(typeof value.selection.plannerValue === 'number' || value.selection.plannerValue === 'default'
+                    ? { plannerValue: value.selection.plannerValue } : {}) });
+        if (this.contexts.size > 512)
+            this.contexts.delete(this.contexts.keys().next().value);
     }
     /**
      * Conversation identity comes from native request labels. Planner/executor roles use the
      * structured `exit_plan_mode` and `enter_plan_mode` capabilities; prompt text is never used.
-     * Ambiguous hand-off tools fail closed instead of guessing a role.
+     * A renderer-registered context is authoritative; without one the proxy infers the mode
+     * from the same structured tools and fails closed on ambiguous hand-off capabilities.
      */
     contextForRequest(body, originalModel) {
         const labels = object(body.labels) ? body.labels : {};
@@ -129,13 +156,22 @@ class NativeFallbackManager {
         if (!id(conversationId))
             return undefined;
         const rootConversationId = id(labels.root_cascade_id) ? labels.root_cascade_id : conversationId;
+        const registered = this.contexts.get(rootConversationId) || this.states().find((state) => state.conversationId === rootConversationId)?.mode;
         if (rootConversationId !== conversationId)
-            return { conversationId, rootConversationId, mode: 'single', role: 'subagent', originalModel };
+            return { conversationId, rootConversationId, mode: registered || 'single', role: 'subagent', originalModel };
         const tools = Array.isArray(body.tools) ? body.tools : [];
         const names = tools.flatMap((tool) => object(tool) && Array.isArray(tool.functionDeclarations)
             ? tool.functionDeclarations.filter(object).map((declaration) => declaration.name) : []);
         const planner = names.includes('exit_plan_mode');
         const executor = names.includes('enter_plan_mode');
+        if (registered) {
+            if (registered === 'orchestrator') {
+                if (planner === executor)
+                    return undefined;
+                return { conversationId, rootConversationId, mode: registered, role: planner ? 'planner' : 'executor', originalModel };
+            }
+            return { conversationId, rootConversationId, mode: registered, role: 'single', originalModel };
+        }
         if (planner && executor)
             return undefined;
         if (!planner && !executor)
@@ -165,7 +201,11 @@ class NativeFallbackManager {
                 !Number.isFinite(entry.activatedAt) || !Number.isFinite(entry.retryAt))
                 throw new Error('Invalid quota-continuity state entry.');
             return { conversationId: entry.conversationId, originalModel: entry.originalModel,
-                mode: entry.mode, activatedAt: entry.activatedAt, retryAt: entry.retryAt };
+                mode: entry.mode, activatedAt: entry.activatedAt, retryAt: entry.retryAt,
+                ...(object(entry.nativeSelection) && Number.isSafeInteger(entry.nativeSelection.modelValue)
+                    ? { nativeSelection: entry.nativeSelection } : {}),
+                ...(object(entry.usedModels) ? { usedModels: Object.fromEntries(Object.entries(entry.usedModels)
+                        .filter(([role, name]) => ['single', 'planner', 'executor', 'subagent'].includes(role) && id(name))) } : {}) };
         });
     }
     key(context) {
@@ -207,10 +247,21 @@ class NativeFallbackManager {
         const previous = this.states().find((entry) => entry.conversationId === key);
         const entries = this.states().filter((entry) => entry.conversationId !== key);
         entries.push({ conversationId: key, mode: context.mode, originalModel: context.originalModel,
-            activatedAt: previous?.activatedAt ?? this.now(), retryAt: this.now() + delay });
+            activatedAt: previous?.activatedAt ?? this.now(), retryAt: this.now() + delay,
+            nativeSelection: previous?.nativeSelection || this.selections.get(key), usedModels: previous?.usedModels });
         writeJson(this.stateFile, { version: 1, entries: entries.slice(-512) });
         this.probes.delete(key);
         return model;
+    }
+    activatePreflight(value, models) {
+        if (!object(value) || value.quotaBlocked !== true || value.remainingFraction !== 0 ||
+            !id(value.conversationId) || !id(value.originalModel) || value.originalModel.startsWith('custom-'))
+            throw new Error('A verified native quota block is required.');
+        this.registerContext(value);
+        const reset = typeof value.resetTime === 'string' && Number.isFinite(Date.parse(value.resetTime)) ? value.resetTime : undefined;
+        this.activate({ conversationId: value.conversationId, mode: value.mode,
+            role: value.mode === 'orchestrator' ? 'planner' : 'single', originalModel: value.originalModel }, 429, JSON.stringify({ error: { details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'QUOTA_EXHAUSTED',
+                        metadata: reset ? { quotaResetTimeStamp: reset } : {} }] } }), models);
     }
     officialSuccess(context) {
         const key = this.key(context);
@@ -225,6 +276,35 @@ class NativeFallbackManager {
         for (const entry of entries)
             if (entry.conversationId === key)
                 entry.retryAt = this.now() + UNKNOWN_RESET_MS;
+        writeJson(this.stateFile, { version: 1, entries });
+    }
+    deferRecovery(conversationId) {
+        if (!id(conversationId))
+            throw new Error('Invalid conversation identifier.');
+        const entries = this.states();
+        for (const entry of entries)
+            if (entry.conversationId === conversationId)
+                entry.retryAt = this.now() + UNKNOWN_RESET_MS;
+        this.probes.delete(conversationId);
+        writeJson(this.stateFile, { version: 1, entries });
+    }
+    markNativeReserve(conversationId, reserveValue) {
+        if (!id(conversationId) || !Number.isSafeInteger(reserveValue) || reserveValue < 0)
+            throw new Error('Invalid native reserve selection.');
+        const entries = this.states();
+        const state = entries.find((entry) => entry.conversationId === conversationId);
+        if (state?.nativeSelection)
+            state.nativeSelection.reserveValue = reserveValue;
+        writeJson(this.stateFile, { version: 1, entries });
+    }
+    recordUse(context, name) {
+        if (!id(name))
+            return;
+        const entries = this.states();
+        const state = entries.find((entry) => entry.conversationId === this.key(context));
+        if (!state || state.usedModels?.[context.role] === name)
+            return;
+        state.usedModels = { ...state.usedModels, [context.role]: name };
         writeJson(this.stateFile, { version: 1, entries });
     }
     reset(conversationId) {

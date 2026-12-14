@@ -658,6 +658,9 @@ async function runNativeReserve(call, res, name) {
     if (res.destroyed || res.writableEnded)
         return;
     res.setHeader('X-Antigravity-Reserve-Model', model.name);
+    const context = fallbackContext(call);
+    if (context)
+        call.manager.recordUse(context, model.name);
     const reserve = { ...model, fallbackModels: model.fallbackModels?.filter((name) => call.models.some((candidate) => candidate.name === name && (0, nativeQuotaFallback_1.eligibleFallbackModel)(candidate))) };
     await (0, customRequest_1.runCustomModelRequest)(res, reserve, call.prepared.body, call.stream, call.models, true, 'request', call.prepared, { cause: 'quota-reserve', originalModel: call.modelName });
 }
@@ -782,7 +785,12 @@ function forwardToGoogle(req, res, reqBody, nativeSubagent, cloudCodeOrigin, fal
                     try {
                         const text = proxyRes.headers['content-encoding'] === 'gzip'
                             ? require('zlib').gunzipSync(original, { maxOutputLength: 64 * 1024 }).toString('utf8') : original.toString('utf8');
-                        const context = fallbackContext(fallback);
+                        let context = fallbackContext(fallback);
+                        // Native UI navigation can complete just after the first inference was dispatched.
+                        for (let pending = 0; !context && pending < 10 && !res.destroyed; pending++) {
+                            await new Promise((resolve) => setTimeout(resolve, 50));
+                            context = fallbackContext(fallback);
+                        }
                         const reserve = context && fallback.manager.activate(context, proxyRes.statusCode || 500, text, fallback.models, proxyRes.headers['retry-after']);
                         if (reserve) {
                             electron_log_1.default.info('[Proxy] Activating quota reserve after the account pool gave up:', reserve.name);
@@ -1549,6 +1557,17 @@ function handleRequest(req, res) {
                         ? (0, subagentModels_1.resolveConfiguredSubagentModel)(customModels, prepared.modelName)
                         : requestedCustomModel;
                     if (matchedCustomModel) {
+                        try {
+                            const quotaManager = (0, nativeQuotaFallback_1.getNativeFallbackManager)(path.dirname(getCustomModelsPath()));
+                            if (quotaManager.settings(customModels).enabled) {
+                                const customContext = quotaManager.contextForRequest(actualGeminiBody, matchedCustomModel.name);
+                                if (customContext)
+                                    quotaManager.recordUse(customContext, matchedCustomModel.name);
+                            }
+                        }
+                        catch {
+                            electron_log_1.default.warn('[Proxy] Quota continuity metadata unavailable; preserving explicit custom selection.');
+                        }
                         electron_log_1.default.info(`[Proxy] Intercepting Cloud Code generation for custom model: ${modelName} => ${matchedCustomModel.displayName}`);
                         const isStream = req.url.includes('streamGenerateContent') || req.url.includes('alt=sse');
                         // Resolve fileData URIs then route to translator

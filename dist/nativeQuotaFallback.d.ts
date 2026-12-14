@@ -28,6 +28,12 @@ export interface NativeFallbackState {
     originalModel: string;
     activatedAt: number;
     retryAt: number;
+    nativeSelection?: {
+        modelValue: number;
+        plannerValue?: number | string;
+        reserveValue?: number;
+    };
+    usedModels?: Partial<Record<NativeFallbackContext['role'], string>>;
 }
 export declare function eligibleFallbackModel(model: FallbackModelRef): boolean;
 /** Reserves stay empty until the user chooses one; nothing is preselected. */
@@ -40,11 +46,15 @@ export declare class NativeFallbackManager {
     readonly settingsFile: string;
     readonly stateFile: string;
     private readonly probes;
+    private readonly contexts;
+    private readonly selections;
     constructor(directory: string, now?: () => number);
+    registerContext(value: unknown): void;
     /**
      * Conversation identity comes from native request labels. Planner/executor roles use the
      * structured `exit_plan_mode` and `enter_plan_mode` capabilities; prompt text is never used.
-     * Ambiguous hand-off tools fail closed instead of guessing a role.
+     * A renderer-registered context is authoritative; without one the proxy infers the mode
+     * from the same structured tools and fails closed on ambiguous hand-off capabilities.
      */
     contextForRequest(body: Record<string, unknown>, originalModel: string): NativeFallbackContext | undefined;
     settings(models: FallbackModelRef[]): NativeFallbackSettings;
@@ -55,8 +65,12 @@ export declare class NativeFallbackManager {
     private target;
     route(context: NativeFallbackContext, models: FallbackModelRef[]): FallbackModelRef | undefined;
     activate(context: NativeFallbackContext, status: number, body: string, models: FallbackModelRef[], retryAfter?: string | string[]): FallbackModelRef | undefined;
+    activatePreflight(value: unknown, models: FallbackModelRef[]): void;
     officialSuccess(context: NativeFallbackContext): void;
     officialFailure(context: NativeFallbackContext): void;
+    deferRecovery(conversationId: string): void;
+    markNativeReserve(conversationId: string, reserveValue: number): void;
+    recordUse(context: NativeFallbackContext, name: string): void;
     reset(conversationId?: string): void;
 }
 export declare function getNativeFallbackManager(directory: string): NativeFallbackManager;

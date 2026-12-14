@@ -1,16 +1,20 @@
 # Quota continuity in standalone 2.40 (proxy)
 
 This change continues an existing native conversation with a configured custom model
-when Google confirms that its quota is exhausted. It is the proxy half of #113; the
-renderer adapter that exposes the settings and drives the native model picker is a
-separate follow-up pull request.
+when Google confirms that its quota is exhausted. It is part of #113: the proxy half
+landed first, and this follow-up adds the renderer settings and adapter.
 
 ## Scope
 
 - Quota classification, reserve routing, the retry of the pending native inference
   through the existing custom translator, a log line and a Diagnostics entry.
-- No renderer changes, no `__reactFiber$` access and no replacement of native
-  services. Conversation identity and role come from the native request only.
+- Renderer: the **Quota continuity** settings panel and the active-reserve notice,
+  all in English, with every reserve select starting empty ("Select a custom model")
+  and nothing preselected.
+- The renderer adapter reads the native standalone 2.40 model picker through
+  `__reactFiber$` props and wraps `startCascade` to bind a quota-blocked draft to its
+  confirmed conversation. It depends on private 2.40 internals and fails closed when
+  the expected shape is missing.
 
 ## When the reserve activates
 
@@ -67,6 +71,26 @@ names reference existing saved models and never duplicate credentials.
 - Diagnostics: the retried request is recorded with `cause: "quota-reserve"` and the
   original native model name, so the switch is visible in the existing Diagnostics
   view without storing prompts or response text.
+
+## Renderer settings and notices
+
+Open **Settings → Models → Custom Models → Quota continuity**. All labels are in
+English:
+
+- **Automatic quota switch** — Disabled (default) or Enabled.
+- **Reserve model for single conversations and subagents**.
+- **Orchestration reserve profile** — **Planner reserve** and **Executor reserve**.
+- **After quota recovery** — return to the official model automatically (default) or
+  stay on the reserve until manually switched.
+
+Each reserve select carries an empty "Select a custom model" option. New settings
+save empty reserves, so an unconfigured panel does not send traffic to any provider
+until the user chooses one.
+
+While a conversation is on reserve, the notice shows `Quota reserve: <model>` (or
+`Quota reserve — planner: <model>; executor: <model>.` in orchestration mode) with a
+**Return to primary profile** button. The proxy keeps the state until the next
+official generation succeeds or the user returns manually.
 
 ## Validation
 

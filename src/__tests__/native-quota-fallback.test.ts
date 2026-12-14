@@ -41,6 +41,36 @@ describe('quota continuity configuration and state', () => {
     expect(manager.contextForRequest({ ...body, labels: { cascade_id: 'child', root_cascade_id: 'roles' } }, 'official'))
       .toMatchObject({ mode: 'single', role: 'subagent' });
   });
+  it('uses a registered renderer context and keeps native selections across restarts', () => {
+    const { manager, directory } = fixture();
+    manager.registerContext({ conversationId: 'roles', mode: 'orchestrator' });
+    const body = { labels: { cascade_id: 'roles' }, tools: [{ functionDeclarations: [{ name: 'exit_plan_mode' }] }] };
+    expect(manager.contextForRequest(body, 'official')).toMatchObject({ mode: 'orchestrator', role: 'planner' });
+    expect(manager.contextForRequest({ ...body, tools: [{ functionDeclarations: [{ name: 'enter_plan_mode' }] }] }, 'official')?.role)
+      .toBe('executor');
+    expect(manager.contextForRequest({ ...body, tools: [] }, 'official')).toBeUndefined();
+    expect(manager.contextForRequest({ ...body, labels: { cascade_id: 'child', root_cascade_id: 'roles' } }, 'official')?.role)
+      .toBe('subagent');
+    const value = { conversationId: 'preflight', mode: 'orchestrator', quotaBlocked: true, remainingFraction: 0,
+      originalModel: 'official', selection: { modelValue: 42, plannerValue: 'default' } };
+    expect(() => manager.activatePreflight({ ...value, remainingFraction: 0.2 }, models)).toThrow();
+    manager.activatePreflight(value, models);
+    manager.markNativeReserve('preflight', 10001);
+    manager.registerContext({ ...value, selection: { modelValue: 10001 } });
+    const restarted = new NativeFallbackManager(directory);
+    expect(restarted.states().find((entry) => entry.conversationId === 'preflight')?.nativeSelection)
+      .toEqual({ modelValue: 42, plannerValue: 'default', reserveValue: 10001 });
+  });
+  it('records actual custom role selections without replacing the configured reserve', () => {
+    const { manager, directory, settings } = fixture();
+    const planner = { ...context, mode: 'orchestrator' as const, role: 'planner' as const };
+    manager.activate(planner, 429, quota, models);
+    manager.recordUse(planner, models[0].name);
+    manager.recordUse({ ...planner, role: 'executor' }, 'glm');
+    const restarted = new NativeFallbackManager(directory);
+    expect(restarted.states()[0].usedModels).toEqual({ planner: models[0].name, executor: 'glm' });
+    expect(restarted.settings(models).orchestration).toEqual(settings.orchestration);
+  });
   it('starts opt-in with every reserve empty instead of preselecting a provider', () => {
     expect(defaultFallbackSettings()).toEqual({ version: 1, enabled: false, singleModelName: '',
       orchestration: { plannerModelName: '', executorModelName: '' }, recoveryPolicy: 'automatic' });

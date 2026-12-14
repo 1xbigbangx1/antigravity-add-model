@@ -5,11 +5,41 @@ import * as path from 'node:path';
 import { allocateModelIdentities } from './modelIdentity';
 import { nativeCatalogCapabilities, nativeModelExperiments, type CustomModelConfig } from './proxy/modelUtils';
 import { getContextInformation } from './chatContext';
+import { getNativeFallbackManager } from './nativeQuotaFallback';
 
 export function createModelActions(
   manager: ReturnType<typeof createModelManager>,
 ): Record<string, (...args: unknown[]) => unknown> {
   return {
+    'storage:mark-native-fallback-selection': (conversationId, reserveValue) => {
+      if (typeof conversationId !== 'string' || typeof reserveValue !== 'number') throw new Error('Invalid native selection.');
+      getNativeFallbackManager(path.dirname(manager.store.filename)).markNativeReserve(conversationId, reserveValue);
+      return { success: true };
+    },
+    'storage:defer-native-fallback-recovery': (conversationId) => {
+      if (typeof conversationId !== 'string') throw new Error('Invalid conversation identifier.');
+      getNativeFallbackManager(path.dirname(manager.store.filename)).deferRecovery(conversationId);
+      return { success: true };
+    },
+    'storage:activate-native-fallback-preflight': (value) => {
+      getNativeFallbackManager(path.dirname(manager.store.filename)).activatePreflight(value, manager.store.list());
+      return { success: true };
+    },
+    'storage:register-native-fallback-context': (value) => {
+      getNativeFallbackManager(path.dirname(manager.store.filename)).registerContext(value);
+      return { success: true };
+    },
+    'storage:get-native-fallback': () => {
+      const fallback = getNativeFallbackManager(path.dirname(manager.store.filename));
+      return { success: true, settings: fallback.settings(manager.store.list()), states: fallback.states() };
+    },
+    'storage:save-native-fallback': (value) => ({ success: true,
+      settings: getNativeFallbackManager(path.dirname(manager.store.filename)).save(value, manager.store.list()) }),
+    'storage:reset-native-fallback': (conversationId) => {
+      if (conversationId !== undefined && typeof conversationId !== 'string') throw new Error('Invalid conversation identifier.');
+      getNativeFallbackManager(path.dirname(manager.store.filename)).reset(conversationId as string | undefined);
+      return { success: true };
+    },
     'storage:get-custom-models': () => {
       const models = manager.store.list();
       const uniqueModels: typeof models = [];

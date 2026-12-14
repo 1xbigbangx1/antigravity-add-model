@@ -251,6 +251,13 @@ describe('standalone custom model addon', () => {
   it('registers only addon storage channels and exposes no replacement renderer APIs', () => {
     const fixture = createFixture(true);
     expect([...fixture.handlers.keys()]).toEqual([
+      'storage:mark-native-fallback-selection',
+      'storage:defer-native-fallback-recovery',
+      'storage:activate-native-fallback-preflight',
+      'storage:register-native-fallback-context',
+      'storage:get-native-fallback',
+      'storage:save-native-fallback',
+      'storage:reset-native-fallback',
       'storage:get-custom-models',
       'storage:save-custom-model',
       'storage:delete-custom-model',
